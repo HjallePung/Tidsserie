@@ -1,85 +1,172 @@
-function modelinit = aaPopModel(model, nA, nC)
+function [bestModel, bestScore, bestInfo, currentInfo] = ...
+    aaPopModel(data, popAR, highestOrder, existingModel)
 
-    arguments
-        model
-        nA (1,1) double {mustBeInteger, mustBeNonnegative}
-        nC (1,1) double {mustBeInteger, mustBeNonnegative}
+    data = data(:);
+
+    if nargin < 4
+        existingModel = [];
     end
 
-    % Check that parameter uncertainties are available
-    [~, sd] = getpvec(model, 'free');
+    % Evaluate current model using the same objective as aaGrowModel
+    [~, ~, ~, currentInfo] = ...
+        aaGrowModel(data, [], highestOrder, existingModel);
 
-    if isempty(sd)
-        error('The input model must be estimated before popping.');
+    % Initialize best candidate
+    bestModel = [];
+    bestScore = -Inf;
+
+    bestInfo = currentInfo;
+    bestInfo.objective = Inf;
+    bestInfo.removedLag = [];
+    bestInfo.popAR = popAR;
+
+    % Nothing to remove from an empty model
+    if isempty(existingModel)
+        return
     end
 
-    % Extract coefficients and standard deviations
-    [A,~,C,~,~,dA,~,dC] = polydata(model);
+    % Extract existing polynomials
+    A0 = existingModel.A(:).';
+    C0 = existingModel.C(:).';
 
-    freeA = model.Structure.A.Free;
-    freeC = model.Structure.C.Free;
+    freeA0 = false(size(A0));
+    freeC0 = false(size(C0));
 
-    % Pop parameters
-    [A, freeA] = popPolynomial(A, dA, freeA, nA, 'a');
-    [C, freeC] = popPolynomial(C, dC, freeC, nC, 'c');
+    Ts = existingModel.Ts;
 
-    % Construct new model
-    modelinit = idpoly(A, [], C, 'Ts', model.Ts);
-
-    modelinit.Structure.A.Free = freeA;
-    modelinit.Structure.C.Free = freeC;
-
-    fprintf('\nNew model: ARMA(%d,%d)\n', ...
-        length(A)-1, length(C)-1);
-
-    fprintf('Free A parameters: %d\n', sum(freeA));
-    fprintf('Free C parameters: %d\n', sum(freeC));
-
-end
-
-
-function [P, free] = popPolynomial(P, dP, free, nPop, name)
-
-    P = P(:).';
-    dP = dP(:).';
-    free = logical(free(:).');
-
-    % Never remove the leading coefficient
-    free(1) = false;
-
-    % Identify free parameters
-    idx = find(free);
-
-    if nPop > numel(idx)
-        error('Cannot pop %d parameters from polynomial %s.', ...
-            nPop, upper(name));
+    % Extract free parameter masks
+    if length(A0) > 1
+        freeA0 = logical(existingModel.Structure.A.Free);
     end
 
-    if nPop > 0
+    if length(C0) > 1
+        freeC0 = logical(existingModel.Structure.C.Free);
+    end
 
-        % Rank parameters by significance
-        Z = abs(P(idx))./dP(idx);
+    freeA0 = freeA0(:).';
+    freeC0 = freeC0(:).';
 
-        [~, order] = sort(Z, 'ascend');
+    % Leading coefficients must remain fixed
+    freeA0(1) = false;
+    freeC0(1) = false;
 
-        % Remove the least significant parameters
-        for i = 1:nPop
+    % Identify parameters available for removal
+    if popAR
+        candidates = find(freeA0);
+    else
+        candidates = find(freeC0);
+    end
 
-            j = idx(order(i));
+    failedModels = 0;
+    firstError = '';
 
-            fprintf('Popped %s%d (Z = %.4f)\n', ...
-                name, j-1, Z(order(i)));
+    % Try removing every available parameter
+    for idx = candidates
 
-            P(j) = 0;
-            free(j) = false;
+        A = A0;
+        C = C0;
+
+        freeA = freeA0;
+        freeC = freeC0;
+
+        % Remove selected parameter
+        if popAR
+
+            A(idx) = 0;
+            freeA(idx) = false;
+
+        else
+
+            C(idx) = 0;
+            freeC(idx) = false;
 
         end
+
+        % Remove trailing fixed zeros
+        lastA = find(A ~= 0 | freeA, 1, 'last');
+        lastC = find(C ~= 0 | freeC, 1, 'last');
+
+        A = A(1:lastA);
+        C = C(1:lastC);
+
+        freeA = freeA(1:lastA);
+        freeC = freeC(1:lastC);
+
+        try
+
+            % Construct reduced model
+            modelinit = idpoly(A, [], C, 'Ts', Ts);
+
+            % Apply free parameter masks
+            if length(A) > 1
+                modelinit.Structure.A.Free = freeA;
+            end
+
+            if length(C) > 1
+                modelinit.Structure.C.Free = freeC;
+            end
+
+            % Retain initial noise variance
+            modelinit.NoiseVariance = ...
+                existingModel.NoiseVariance;
+
+            % Reestimate remaining parameters
+            if nnz(freeA) + nnz(freeC) > 0
+
+                candidate = pem(data, modelinit);
+
+            else
+
+                % No free parameters remain
+                candidate = modelinit;
+
+                e_hat = filter(A, C, data);
+                e_hat = e_hat(highestOrder+1:end);
+
+                noiseVariance = mean(e_hat.^2);
+
+                if isfinite(noiseVariance) && noiseVariance > 0
+                    candidate.NoiseVariance = noiseVariance;
+                end
+
+            end
+
+            % Evaluate using exactly the same objective as aaGrowModel
+            [~, score, ~, info] = ...
+                aaGrowModel(data, [], highestOrder, candidate);
+
+            % Store removal information
+            info.popAR = popAR;
+            info.removedLag = idx - 1;
+
+            % Keep candidate with lowest objective
+            if info.objective < bestInfo.objective
+
+                bestModel = candidate;
+                bestScore = score;
+                bestInfo = info;
+
+            end
+
+        catch ME
+
+            failedModels = failedModels + 1;
+
+            if isempty(firstError)
+                firstError = ME.message;
+            end
+
+        end
+
     end
 
-    % Remove trailing fixed zeros
-    last = find(P ~= 0 | free, 1, 'last');
+    % Report failed estimations
+    if failedModels > 0
 
-    P = P(1:last);
-    free = free(1:last);
+        warning(['%d removal candidates failed.\n' ...
+                 'First error: %s'], ...
+                 failedModels, firstError);
+
+    end
 
 end
